@@ -468,6 +468,22 @@ void add_accelerator() {
   g_nodes.push_back(std::move(n));
 }
 
+// When GPU rendering is active, answer IOMFBRGBMultiPlaneSupportKey=false on the display
+// service even for pre-existing registry.bin caches so Core Animation picks a single-plane
+// FP16 framebuffer instead of two-plane RGB10A8_2P_XR10.
+void ensure_single_plane_framebuffer() {
+  if (!gpu::present()) return;
+  for (Node& n : g_nodes) {
+    if (n.cls != "IOMobileFramebufferShim") continue;
+    if (n.props.get("IOMFBRGBMultiPlaneSupportKey")) continue;
+    if (n.props.t == Value::kNone) n.props.t = Value::kDict;
+    Value v;
+    v.t = Value::kBool;
+    v.b = false;
+    n.props.dict.emplace_back("IOMFBRGBMultiPlaneSupportKey", std::move(v));
+  }
+}
+
 void load() {
   if (g_loaded) return;
   g_loaded = true;
@@ -491,6 +507,7 @@ void load() {
   if (!BinParser(buf.data(), buf.size()).parse(&root)) fatal("IOKit registry: bad file");
   add_node(root, -1);
   add_accelerator();
+  ensure_single_plane_framebuffer();
   ILOG(kLoad, "IOKit registry: %zu nodes", g_nodes.size());
 }
 
@@ -789,6 +806,9 @@ std::atomic<bool> g_front_on_host{false};
 // reads the surface no more.
 void present(uint32_t swap_id, uint32_t surface_id, bool by_host = false, bool* copied = nullptr) {
   if (copied) *copied = false;
+  // Whether the panel link can read this surface's pixels (4-byte elements). One it cannot
+  // (an FP16 framebuffer: 8 bytes) still goes to the host, whose GPU draws any format.
+  bool panel_readable = true;
   if (surface_id != g_front.id) {
     iosurface::Props lay;
     void* base = nullptr;
@@ -801,22 +821,23 @@ void present(uint32_t swap_id, uint32_t surface_id, bool by_host = false, bool* 
       ILOG(kMissing, "framebuffer: swap %u surface %u is %ux%u with %u bytes per element", swap_id, surface_id, w, h,
            lay.bytes_per_element);
       iosurface::unhold(surface_id);
-      return;
+      panel_readable = false;
+    } else {
+      uint32_t old;
+      {
+        std::lock_guard<std::mutex> hold(g_front.lock);
+        old = g_front.id;
+        g_front.id = surface_id;
+        g_front.picture = {static_cast<const uint8_t*>(base), w, h, lay.bytes_per_row};
+      }
+      if (old) iosurface::unhold(old);
     }
-    uint32_t old;
-    {
-      std::lock_guard<std::mutex> hold(g_front.lock);
-      old = g_front.id;
-      g_front.id = surface_id;
-      g_front.picture = {static_cast<const uint8_t*>(base), w, h, lay.bytes_per_row};
-    }
-    if (old) iosurface::unhold(old);
   }
   hostlink::set_scanout(front_lock, front_unlock);
   // The GPU's picture, where the host shows those: the surface's pages are not read at all.
   const bool on_host = by_host && gpu::present_surface(surface_id, copied);
   g_front_on_host.store(on_host);
-  if (!on_host) hostlink::changed();
+  if (!on_host && panel_readable) hostlink::changed();
 }
 
 // A swap names, for each layer, a shared event to wait on and one to signal: the GPU's work

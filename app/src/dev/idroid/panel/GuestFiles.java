@@ -30,6 +30,38 @@ final class GuestFiles {
     static void install(Context c, File root) {
         copy(c, "assets/audio/iDroidAudio.driver/", new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"));
         if (copy(c, "assets/installer/", new File(root, "usr/libexec")) > 0) installerJob(c, root);
+        ensureKeyboardManagedPrefs(root);
+    }
+
+    /**
+     * Ensures dictation is disabled in managed preferences even on roots prepared before
+     * tools/fwprep wrote it, preventing Spotlight from spinning a CPU core polling assistantd.
+     */
+    private static void ensureKeyboardManagedPrefs(File root) {
+        File f = new File(root, "private/var/Managed Preferences/mobile/com.apple.keyboard.preferences.plist");
+        if (f.exists()) return;
+        File parent = f.getParentFile();
+        if (parent != null) parent.mkdirs();
+        String plist = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                + "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
+                + "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+                + "<plist version=\"1.0\">\n"
+                + "<dict>\n"
+                + "\t<key>DictationLanguagesEnabled</key>\n"
+                + "\t<dict>\n"
+                + "\t\t<key>en_US</key>\n"
+                + "\t\t<false/>\n"
+                + "\t</dict>\n"
+                + "</dict>\n"
+                + "</plist>\n";
+        File fresh = new File(f.getPath() + ".new");
+        try (OutputStream out = new FileOutputStream(fresh)) {
+            out.write(plist.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        } catch (IOException e) {
+            Log.w(TAG, "cannot write " + f, e);
+            return;
+        }
+        if (!fresh.renameTo(f)) Log.w(TAG, "cannot put " + f + " in place");
     }
 
     /**

@@ -490,3 +490,42 @@ index d6945d81aca42b5bf05a4bca3d55ba9625e6efe9..463562a6ee7c7cd1eac198593ee87201
  #[test]
  fn a_zero_fill_fills_whole_words_and_copies_the_bytes_outside_them() {
      let fill = |fill: Option<(u64, u64)>, copies: &[(u64, u64)]| Plan {
+diff --git a/crates/metal2vulkan/src/lower/fragment/mod.rs b/crates/metal2vulkan/src/lower/fragment/mod.rs
+index ef4c699d4d927c5fd86d7d0c1180601b786ffbc3..a31c87cbb803401bc1760b4bdca266acdacd310f 100644
+--- a/crates/metal2vulkan/src/lower/fragment/mod.rs
++++ b/crates/metal2vulkan/src/lower/fragment/mod.rs
+@@ -277,7 +277,16 @@ pub fn finish(cx: &mut SelectCx<'_>, m: &mut Meter) -> Result<(), Error> {
+     }
+     coverage::finish(cx)?;
+     let interlock = if rog::declared(cx) {
+-        Some(rog::mode(cx)?)
++        match rog::mode(cx) {
++            Ok(mode) => Some(mode),
++            // iDroid: a device without fragment shader pixel interlock (Adreno 830) would refuse
++            // the function, and Core Animation's inplace_copy (a raster order group on the
++            // texture it reads and writes) aborts backboardd with it. Each of its fragments
++            // reads and writes its own pixel, so the body runs unordered instead: overlapping
++            // fragments of one draw may race, where Metal would order them.
++            Err(_) if cx.stage == Stage::Fragment => None,
++            Err(e) => return Err(e),
++        }
+     } else {
+         None
+     };
+diff --git a/crates/metal2vulkan/src/pipeline/link/graphics.rs b/crates/metal2vulkan/src/pipeline/link/graphics.rs
+index ee6298998521e63469bd69ebe125d6f79957b6fc..e0fa4d30d790242c2b21e33a9683ca32764f3116 100644
+--- a/crates/metal2vulkan/src/pipeline/link/graphics.rs
++++ b/crates/metal2vulkan/src/pipeline/link/graphics.rs
+@@ -1239,7 +1239,11 @@ fn check_outputs(
+     }
+     // VUID-RuntimeSpirv-Fragment-06427: with dual-source blending, the attachments written stay
+     // within the dual-source limit.
+-    if written.len() as u64 > u64::from(max) {
++    // iDroid: Core Animation's path_blit blends color(0) with its second output and writes
++    // two more attachments plainly. Drivers with a limit of 1 (Adreno 830) would refuse the
++    // pipeline, and backboardd aborts on the refusal; where only attachment 0 reads a second
++    // output, the pipeline is built outside the VUID instead.
++    if written.len() as u64 > u64::from(max) && dual != [0] {
+         return Err(over(written.len() as u64));
+     }
+     Ok(())
